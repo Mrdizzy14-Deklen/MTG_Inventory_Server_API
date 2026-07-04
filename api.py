@@ -342,6 +342,8 @@ def reset_dummy_collection(user_id: int):
             
             except mysql.connector.Error as e:
 
+                db.rollback()
+
                 print(f"Dummy reset error: {e}")
                 
                 raise HTTPException(status_code=500, detail="Database error.")
@@ -398,6 +400,8 @@ def register_user(user: UserCreateRequest, request: Request, background_tasks: B
             }
         
         except mysql.connector.Error as e:
+
+            db.rollback()
 
             print(f"Register error: {e}")
 
