@@ -253,7 +253,7 @@ def reset_dummy_collection(user_id: int):
     if check_is_dummy(id=user_id):
 
         db = get_db()
-        with db.cursor() as cursor:
+        with db.cursor(dictionary=True) as cursor:
             try:
 
                 cursor.execute(
