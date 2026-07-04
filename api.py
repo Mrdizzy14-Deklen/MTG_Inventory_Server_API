@@ -248,6 +248,107 @@ async def trigger_discord_bot(discord_handle: str, token: str, username: str):
         print_notify(f"Failed to communicate with Discord bot: {e}", severity=1)
         raise HTTPException(status_code=500, detail="Failed to communicate with Discord bot.")
 
+def reset_dummy_collection(user_id: int):
+
+    if check_is_dummy(id=user_id):
+
+        db = get_db()
+        with db.cursor() as cursor:
+            try:
+
+                cursor.execute(
+                    """
+                    DELETE FROM inventory 
+                    WHERE user_id = %s
+                    """, 
+                    (user_id,)
+                    )
+                
+                default_cards = [
+                    {"name": "Arcane Signet", "qty": 3},
+                    {"name": "Atraxa, Praetors' Voice", "qty": 1},
+                    {"name": "Blood Artist", "qty": 1},
+                    {"name": "Command Tower", "qty": 4},
+                    {"name": "Curse of the Swine", "qty": 1},
+                    {"name": "Fog", "qty": 1},
+                    {"name": "Forest", "qty": 8},
+                    {"name": "Gnostro, Voice of the Crags", "qty": 1},
+                    {"name": "Henzie \"Toolbox\" Torre", "qty": 1},
+                    {"name": "Reconnaissance Mission", "qty": 1},
+                    {"name": "Shiny Impetus", "qty": 2},
+                    {"name": "Sol Ring", "qty": 2},
+                    {"name": "Windborn Muse", "qty": 2},
+                ]
+
+                names = [card["name"] for card in default_cards]
+                placeholders = ', '.join(['%s'] * len(names))
+                
+                
+                card_quantities = {}
+                for card in default_cards:
+                    card_quantities[card["name"]] = card_quantities.get(card["name"], 0) + card["qty"]
+                
+                card_names = list(card_quantities.keys())
+
+                if not card_names:
+                    return {"status": "success", "message": "No cards provided."}
+
+                placeholders = ', '.join(['%s'] * len(card_names))
+                
+                cursor.execute(
+                    f"""
+                    SELECT card_name, oracle_id 
+                    FROM ref_cards 
+                    WHERE card_name IN ({placeholders})
+                    """, 
+                    tuple(card_names))
+                ref_map = {row['card_name']: row['oracle_id'] for row in cursor.fetchall()}
+
+                missing_cards = [name for name in card_names if name not in ref_map]
+
+                if missing_cards:
+                    raise HTTPException(
+                        status_code=404, 
+                        detail=f"Import aborted. Cards not found in database: {', '.join(missing_cards)}"
+                    )
+
+                insert_data = []
+                total_cards_added = 0
+                
+                for name, qty in card_quantities.items():
+
+                    if name in ref_map:
+
+                        insert_data.append((user_id, ref_map[name], qty))
+                        total_cards_added += qty
+
+                if not insert_data:
+                    return {"status": "success", "message": "No valid cards found to add."}
+                
+                cursor.executemany(
+                    """
+                    INSERT INTO inventory (user_id, oracle_id, quantity) 
+                    VALUES (%s, %s, %s)
+                    ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)
+                    """, 
+                    insert_data
+                )
+
+                db.commit()
+
+                print_notify(f"Dummy user reset.")
+
+                return {"status": "success", "message": f"Added {total_cards_added} cards."}
+            
+            except mysql.connector.Error as e:
+
+                print(f"Dummy reset error: {e}")
+                
+                raise HTTPException(status_code=500, detail="Database error.")
+        
+            finally:
+                db.close()
+
 # --- Account Routes ---
 
 class UserCreateRequest(BaseModel):
@@ -407,6 +508,9 @@ def login_user(request: UserLoginRequest):
     if not verify_password(request.password, user['password_hash']):
         raise HTTPException(status_code=401, detail="Invalid password.")
     
+    if user.get('is_dummy') == 1:
+        reset_dummy_collection(user['id'])
+
     token = create_JWT(data={"user_id": user['id']})
 
     print_notify(f"User logged in: {request.username}")
