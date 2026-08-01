@@ -218,17 +218,28 @@ export default function Page() {
   };
 
   const handleQuantityChange = (oracleId: string, quantity: number) => {
-    setCards(prev =>
-      quantity === 0
-        ? prev.filter(card => card.oracle_id !== oracleId)
-        : prev.map(card =>
+    setCards(prev => {
+      if (quantity === 0) {
+        // If showing unowned, keep the card but mark it unowned.
+        if (showUnowned) {
+          return prev.map(card =>
             card.oracle_id === oracleId
-              ? { ...card, quantity }
+              ? { ...card, quantity: 0 }
               : card
-          )
-    );
+          );
+        }
 
-    // Keep the selected card in sync with the modal
+        // Otherwise remove it from the current results.
+        return prev.filter(card => card.oracle_id !== oracleId);
+      }
+
+      return prev.map(card =>
+        card.oracle_id === oracleId
+          ? { ...card, quantity }
+          : card
+      );
+    });
+
     setSelectedCard(prev =>
       prev && prev.oracle_id === oracleId
         ? { ...prev, quantity }
