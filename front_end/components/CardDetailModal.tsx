@@ -31,7 +31,10 @@ interface CardDetailModalProps {
     notes: string
   ) => Promise<void>;
   currentPreference?: any;
-  onQuantityChange?: () => Promise<void>;
+  onQuantityChange?: (
+    oracleId: string,
+    quantity: number
+  ) => void;
 }
 
 type PreferenceType = 'For Trade' | 'Looking For' | 'Not For Trade' | null;
@@ -107,7 +110,10 @@ export function CardDetailModal({
     setIsUpdatingQuantity(true);
     try {
       await addCard({ name: displayName, quantity: 1 });
-      await onQuantityChange?.();
+
+      if (card.oracle_id) {
+        onQuantityChange?.(card.oracle_id, newQuantity);
+      }
     } catch (error) {
       console.error('Failed to add card:', error);
       setLocalQuantity(localQuantity); // Revert on failure
@@ -123,7 +129,10 @@ export function CardDetailModal({
     setIsUpdatingQuantity(true);
     try {
       await removeCard({ name: displayName, quantity: 1 });
-      await onQuantityChange?.();
+      
+      if (card.oracle_id) {
+        onQuantityChange?.(card.oracle_id, newQuantity);
+      }
     } catch (error) {
       console.error('Failed to remove card:', error);
       setLocalQuantity(localQuantity);

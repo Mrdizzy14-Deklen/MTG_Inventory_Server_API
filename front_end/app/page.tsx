@@ -217,30 +217,6 @@ export default function Page() {
     setIsDetailModalOpen(true);
   };
 
-  const refreshCards = async () => {
-    try {
-      const inventory = await fetchInventory();
-      setCards(inventory);
-
-      // Keep the modal in sync if it's open
-      if (selectedCard) {
-        const updated = inventory.find(
-          c => c.oracle_id === selectedCard.oracle_id
-        );
-
-        if (updated) {
-          setSelectedCard(updated);
-        } else {
-          setSelectedCard({
-            ...selectedCard,
-            quantity: 0,
-          });
-        }
-      }
-    } catch (error) {
-      console.error("Failed to refresh inventory:", error);
-    }
-  };
 
   const handleQuantityChange = (oracleId: string, quantity: number) => {
     setCards(prev =>
@@ -400,7 +376,7 @@ export default function Page() {
             setSelectedCard(null);
           }}
           onUpdatePreference={handleUpdatePreference}
-          onQuantityChange={refreshCards}
+          onQuantityChange={handleQuantityChange}
         />
       )}
     </div>
