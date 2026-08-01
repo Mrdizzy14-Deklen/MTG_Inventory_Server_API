@@ -101,11 +101,11 @@ CREATE TABLE IF NOT EXISTS card_rank_comparisons (
     preferred_oracle_id VARCHAR(36) NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 
-	CONSTRAINT unique_user_card_pair UNIQUE (user_id, card_a_oracle_id,card_b_oracle_id)
+	CONSTRAINT unique_user_card_pair UNIQUE (user_id, card_a_oracle_id,card_b_oracle_id),
     CONSTRAINT comparison_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-    CONSTRAINT comparison_card_a FOREIGN KEY (card_a_oracle_id) REFERENCES ref_cards(oracle_id)
-    CONSTRAINT comparison_card_b FOREIGN KEY (card_b_oracle_id) REFERENCES ref_cards(oracle_id)
-    CONSTRAINT comparison_preferred_card FOREIGN KEY (preferred_oracle_id) REFERENCES ref_cards(oracle_id)
+    CONSTRAINT comparison_card_a FOREIGN KEY (card_a_oracle_id) REFERENCES ref_cards(oracle_id),
+    CONSTRAINT comparison_card_b FOREIGN KEY (card_b_oracle_id) REFERENCES ref_cards(oracle_id),
+    CONSTRAINT comparison_preferred_card FOREIGN KEY (preferred_oracle_id) REFERENCES ref_cards(oracle_id),
 
     INDEX idx_comparison_user_pair (user_id, card_a_oracle_id, card_b_oracle_id),
     INDEX idx_comparison_user_date (user_id, created_at)
