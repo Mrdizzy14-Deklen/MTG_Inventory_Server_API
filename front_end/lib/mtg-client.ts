@@ -197,3 +197,62 @@ export async function removeBulk(cards: BulkCardInput[]): Promise<BulkResponse> 
   });
 }
 
+export interface RankedCard extends Card {
+  oracle_id: string;
+  rating: number;
+  comparisons: number;
+  wins: number;
+  losses: number;
+  rank?: number;
+}
+
+export interface RankingPairState {
+  phase: 'initial' | 'refinement';
+  complete: boolean;
+  total_cards: number;
+  seen_cards: number;
+  total_comparisons: number;
+  cards: RankedCard[];
+}
+
+export interface RankingSession
+  extends RankingPairState {
+  status: 'success';
+  ranking: RankedCard[];
+}
+
+export interface RankingComparisonResponse {
+  status: 'success';
+  updated: RankedCard[];
+  next: RankingPairState;
+}
+
+export async function fetchRankingSession():
+  Promise<RankingSession> {
+  return fetchWithAuth('/ranking_session', {
+    method: 'GET',
+  });
+}
+
+export async function submitRankingChoice(
+  winnerOracleId: string,
+  loserOracleId: string
+): Promise<RankingComparisonResponse> {
+  return fetchWithAuth('/compare_ranking', {
+    method: 'POST',
+    body: JSON.stringify({
+      winner_oracle_id: winnerOracleId,
+      loser_oracle_id: loserOracleId,
+    }),
+  });
+}
+
+export async function resetRankings():
+  Promise<{
+    status: 'success';
+    message: string;
+  }> {
+  return fetchWithAuth('/reset_rankings', {
+    method: 'POST',
+  });
+}

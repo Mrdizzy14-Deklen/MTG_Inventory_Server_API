@@ -74,3 +74,39 @@ ALTER TABLE trade_preferences ADD UNIQUE KEY unique_user_card (user_id, oracle_i
 
 -- 2026-06-25
 ALTER TABLE users ADD COLUMN is_dummy TINYINT(1) DEFAULT 0;
+
+-- 2026-08-01
+CREATE TABLE IF NOT EXISTS card_rankings (
+    user_id INT NOT NULL,
+    oracle_id VARCHAR(36) NOT NULL,
+    rating DOUBLE NOT NULL DEFAULT 1500,
+    comparisons INT UNSIGNED NOT NULL DEFAULT 0,
+    wins INT UNSIGNED NOT NULL DEFAULT 0,
+    losses INT UNSIGNED NOT NULL DEFAULT 0,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (user_id, oracle_id),
+    CONSTRAINT ranking_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+	CONSTRAINT ranking_card FOREIGN KEY (oracle_id) REFERENCES ref_cards(oracle_id)
+
+    INDEX idx_card_rankings_user_rating (user_id, rating)
+);
+
+-- 2026-08-01
+CREATE TABLE IF NOT EXISTS card_rank_comparisons (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    card_a_oracle_id VARCHAR(36) NOT NULL,
+    card_b_oracle_id VARCHAR(36) NOT NULL,
+    preferred_oracle_id VARCHAR(36) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+	CONSTRAINT unique_user_card_pair UNIQUE (user_id, card_a_oracle_id,card_b_oracle_id)
+    CONSTRAINT comparison_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT comparison_card_a FOREIGN KEY (card_a_oracle_id) REFERENCES ref_cards(oracle_id)
+    CONSTRAINT comparison_card_b FOREIGN KEY (card_b_oracle_id) REFERENCES ref_cards(oracle_id)
+    CONSTRAINT comparison_preferred_card FOREIGN KEY (preferred_oracle_id) REFERENCES ref_cards(oracle_id)
+
+    INDEX idx_comparison_user_pair (user_id, card_a_oracle_id, card_b_oracle_id),
+    INDEX idx_comparison_user_date (user_id, created_at)
+);

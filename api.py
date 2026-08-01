@@ -3,6 +3,7 @@ load_dotenv()  # Load environment variables from .env file
 
 from datetime import datetime, timedelta, UTC
 import os
+import random
 import secrets
 from typing import List, Optional
 
@@ -350,6 +351,192 @@ def reset_dummy_collection(user_id: int):
         
             finally:
                 db.close()
+
+# Give every owned card a ranking row
+def ensure_ranking_rows(cursor, user_id: int):
+    cursor.execute(
+        """
+        INSERT IGNORE INTO card_rankings (user_id, oracle_id)
+        SELECT user_id, oracle_id
+        FROM inventory
+        WHERE user_id = %s AND quantity > 0
+        """,
+        (user_id,)
+    )
+
+# Gets a user's card rankings 
+def get_ranked_inventory(cursor, user_id: int):
+    cursor.execute(
+        """
+        SELECT
+            r.oracle_id,
+            r.card_name,
+            r.type_line,
+            r.mana_cost,
+            r.rarity,
+            i.quantity,
+
+            cr.rating,
+            cr.comparisons,
+            cr.wins,
+            cr.losses
+
+        FROM inventory i
+
+        JOIN ref_cards r
+            ON r.oracle_id = i.oracle_id
+
+        JOIN card_rankings cr
+            ON cr.user_id = i.user_id
+            AND cr.oracle_id = i.oracle_id
+
+        WHERE i.user_id = %s
+          AND i.quantity > 0
+
+        ORDER BY
+            cr.rating DESC,
+            r.card_name ASC
+        """,
+        (user_id,)
+    )
+
+    return cursor.fetchall()
+
+# Get all pairs already ranked
+def get_seen_pairs(cursor, user_id: int):
+    cursor.execute(
+        """
+        SELECT card_a_oracle_id, card_b_oracle_id
+        FROM card_rank_comparisons
+        WHERE user_id = %s
+        """,
+        (user_id,)
+    )
+
+    return {
+        (row["card_a_oracle_id"], row["card_b_oracle_id"])
+        for row in cursor.fetchall()
+    }
+
+# Ensure the pairs are always in same order
+def normalize_pair(first_oracle_id: str, second_oracle_id: str):
+    return tuple(sorted((
+        first_oracle_id,
+        second_oracle_id
+    )))
+
+# Choose next pair to rank
+def choose_ranking_pair(cards: list[dict], seen_pairs: set[tuple[str, str]]):
+
+    if len(cards) < 2:
+        return []
+
+    unseen_cards = [
+        card
+        for card in cards
+        if card["comparisons"] == 0
+    ]
+
+    if len(unseen_cards) >= 2:
+        first, second = random.sample(unseen_cards, 2)
+
+        return [first, second]
+
+    if len(unseen_cards) == 1:
+        unseen = unseen_cards[0]
+
+        opponents = [
+            card
+            for card in cards
+            if card["oracle_id"] != unseen["oracle_id"]
+            and normalize_pair(
+                unseen["oracle_id"],
+                card["oracle_id"]
+            ) not in seen_pairs
+        ]
+        if opponents:
+            opponent = min(
+                opponents,
+                key=lambda card: (
+                    card["comparisons"],
+                    abs(card["rating"] - unseen["rating"])
+                )
+            )
+
+        return [unseen, opponent]
+
+    ordered_cards = sorted(
+        cards,
+        key=lambda card: (
+            -card["rating"],
+            card["card_name"]
+        )
+    )
+
+    candidates = []
+
+    for first_index, first in enumerate(ordered_cards):
+
+        for second in ordered_cards[first_index + 1:]:
+
+            pair = normalize_pair(first["oracle_id"], second["oracle_id"])
+
+            if pair in seen_pairs:
+                continue
+
+            rating_difference = abs(first["rating"] - second["rating"])
+
+            comparison_balance = (first["comparisons"] + second["comparisons"])
+
+            score = (rating_difference + comparison_balance * 3)
+
+            candidates.append((score, first, second))
+
+    if not candidates:
+        return []
+
+    _, first, second = min(
+        candidates,
+        key=lambda candidate: candidate[0]
+    )
+
+    return [first, second]
+
+
+def build_ranking_state(cursor, user_id: int):
+
+    ensure_ranking_rows(cursor, user_id)
+
+    cards = get_ranked_inventory(cursor, user_id)
+    seen_pairs = get_seen_pairs(cursor, user_id)
+
+    selected_cards = choose_ranking_pair(cards, seen_pairs)
+
+    seen_cards = sum(1 for card in cards if card["comparisons"] > 0)
+
+    total_comparisons = sum(card["comparisons"] for card in cards) // 2
+
+    phase = ("initial" if seen_cards < len(cards) else "refinement")
+
+    ranking_complete = (len(cards) > 0 and all(card["comparisons"] > 0 for card in cards))
+
+    ranking = []
+
+    for index, card in enumerate(cards):
+        ranking.append({
+            **card,
+            "rank": index + 1
+        })
+
+    return {
+        "phase": phase,
+        "complete": ranking_complete,
+        "total_cards": len(cards),
+        "seen_cards": seen_cards,
+        "total_comparisons": total_comparisons,
+        "cards": selected_cards,
+        "ranking": ranking
+    }
 
 # --- Account Routes ---
 
@@ -1257,6 +1444,267 @@ def search_cards(request: CardSearchRequest, user_id: int = Depends(JWT_get_user
 
             raise HTTPException(status_code=500, detail=f"Database query failed.")
         
+        finally:
+            db.close()
+
+# --- Card Ranking Routes ---
+
+class RankingChoiceRequest(BaseModel):
+    winner_oracle_id: str
+    loser_oracle_id: str
+
+# Gets a list of cards for a user to rank
+@api_router.get("/ranking_session")
+def get_ranking_session(user_id: int = Depends(JWT_get_user)):
+
+    db = get_db()
+    with db.cursor(dictionary=True) as cursor:
+        try:
+
+            state = build_ranking_state(cursor, user_id)
+
+            db.commit()
+
+            return {
+                "status": "success",
+                **state
+            }
+
+        except HTTPException:
+            db.rollback()
+            raise
+
+        except Exception as error:
+            db.rollback()
+
+            print(
+                f"Ranking session failed: {error}"
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to load ranking session."
+            )
+
+        finally:
+            db.close()
+
+# User sends in a ranking
+@api_router.post("/compare_ranking")
+def compare_ranked_cards(request: RankingChoiceRequest, user_id: int = Depends(JWT_get_user)):
+    if (request.winner_oracle_id == request.loser_oracle_id):
+        raise HTTPException(
+            status_code=400,
+            detail="The cards must be different."
+        )
+
+    db = get_db()
+
+    with db.cursor(dictionary=True) as cursor:
+        try:
+
+            ensure_ranking_rows(cursor, user_id)
+
+            cursor.execute(
+                """
+                SELECT
+                    cr.oracle_id,
+                    cr.rating,
+                    cr.comparisons,
+                    cr.wins,
+                    cr.losses
+                FROM card_rankings cr
+                JOIN inventory i ON i.user_id = cr.user_id AND i.oracle_id = cr.oracle_id
+                WHERE cr.user_id = %s AND cr.oracle_id IN (%s, %s) AND i.quantity > 0
+                FOR UPDATE
+                """,
+                (
+                    user_id,
+                    request.winner_oracle_id,
+                    request.loser_oracle_id
+                )
+            )
+
+            ranking_rows = cursor.fetchall()
+
+            if len(ranking_rows) != 2:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Both cards must currently be in your inventory."
+                    )
+                )
+
+            ranking_map = {
+                row["oracle_id"]: row
+                for row in ranking_rows
+            }
+
+            winner = ranking_map[
+                request.winner_oracle_id
+            ]
+
+            loser = ranking_map[
+                request.loser_oracle_id
+            ]
+
+            winner_rating = float(
+                winner["rating"]
+            )
+
+            loser_rating = float(
+                loser["rating"]
+            )
+
+            winner_expected_score = (1 / (1 + 10 ** ((loser_rating - winner_rating) / 400)))
+
+            minimum_comparisons = min(winner["comparisons"], loser["comparisons"])
+
+            if minimum_comparisons < 3:
+                k_factor = 64
+            elif minimum_comparisons < 10:
+                k_factor = 40
+            else:
+                k_factor = 24
+
+            rating_change = (k_factor * (1 - winner_expected_score))
+
+            new_winner_rating = round(winner_rating + rating_change, 4)
+
+            new_loser_rating = round(loser_rating - rating_change, 4)
+
+            cursor.execute(
+                """
+                UPDATE card_rankings
+                SET rating = %s, comparisons = comparisons + 1, wins = wins + 1
+                WHERE user_id = %s AND oracle_id = %s
+                """,
+                (
+                    new_winner_rating,
+                    user_id,
+                    request.winner_oracle_id
+                )
+            )
+
+            cursor.execute(
+                """
+                UPDATE card_rankings
+                SET rating = %s, comparisons = comparisons + 1, losses = losses + 1
+                WHERE user_id = %s AND oracle_id = %s
+                """,
+                (
+                    new_loser_rating,
+                    user_id,
+                    request.loser_oracle_id
+                )
+            )
+
+            card_a, card_b = normalize_pair(
+                request.winner_oracle_id,
+                request.loser_oracle_id
+            )
+
+            cursor.execute(
+                """
+                INSERT INTO card_rank_comparisons (user_id, card_a_oracle_id, card_b_oracle_id, preferred_oracle_id)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (
+                    user_id,
+                    card_a,
+                    card_b,
+                    request.winner_oracle_id
+                )
+            )
+
+            db.commit()
+
+            state = build_ranking_state(cursor, user_id)
+
+            updated_cards = [
+                card for card in state["ranking"]
+                if card["oracle_id"] in {
+                    request.winner_oracle_id,
+                    request.loser_oracle_id
+                }
+            ]
+
+            return {
+                "status": "success",
+                "updated": updated_cards,
+                "next": {
+                    "phase": state["phase"],
+                    "complete": state["complete"],
+                    "total_cards": state["total_cards"],
+                    "seen_cards": state["seen_cards"],
+                    "total_comparisons": (
+                        state["total_comparisons"]
+                    ),
+                    "cards": state["cards"]
+                }
+            }
+
+        except HTTPException:
+            db.rollback()
+            raise
+
+        except Exception as error:
+            db.rollback()
+
+            print(
+                f"Ranking comparison failed: {error}"
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to save ranking choice."
+            )
+
+        finally:
+            db.close()
+
+@api_router.post("/reset_rankings")
+def reset_card_rankings(user_id: int = Depends(JWT_get_user)):
+
+    db = get_db()
+    with db.cursor() as cursor:
+        try:
+
+            cursor.execute(
+                """
+                DELETE FROM card_rank_comparisons
+                WHERE user_id = %s
+                """,
+                (user_id,)
+            )
+
+            cursor.execute(
+                """
+                DELETE FROM card_rankings
+                WHERE user_id = %s
+                """,
+                (user_id,)
+            )
+
+            db.commit()
+
+            return {
+                "status": "success",
+                "message": "Card rankings reset."
+            }
+
+        except Exception as error:
+            db.rollback()
+
+            print(
+                f"Ranking reset failed: {error}"
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to reset rankings."
+            )
+
         finally:
             db.close()
 

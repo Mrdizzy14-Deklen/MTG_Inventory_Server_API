@@ -314,6 +314,14 @@ export default function Page() {
                 Add/Remove Cards
               </Button>
             </Link>
+            <Link href="/ranking">
+            <Button
+              variant="outline"
+              className="border-border hover:bg-muted text-foreground"
+            >
+              Rank Cards
+            </Button>
+          </Link>
           </div>
 
           <div className="flex items-center justify-between">
