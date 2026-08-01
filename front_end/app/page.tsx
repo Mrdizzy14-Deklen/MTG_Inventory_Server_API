@@ -217,31 +217,42 @@ export default function Page() {
     setIsDetailModalOpen(true);
   };
 
-  const handleQuantityChange = (oracleId: string, quantity: number) => {
-    setCards(prev => {
-      if (quantity === 0) {
-        // If showing unowned, keep the card but mark it unowned.
-        if (showUnowned) {
-          return prev.map(card =>
-            card.oracle_id === oracleId
-              ? { ...card, quantity: 0 }
-              : card
-          );
+  const refreshCards = async () => {
+    try {
+      const inventory = await fetchInventory();
+      setCards(inventory);
+
+      // Keep the modal in sync if it's open
+      if (selectedCard) {
+        const updated = inventory.find(
+          c => c.oracle_id === selectedCard.oracle_id
+        );
+
+        if (updated) {
+          setSelectedCard(updated);
+        } else {
+          setSelectedCard({
+            ...selectedCard,
+            quantity: 0,
+          });
         }
-
-        // Otherwise remove it from the current results.
-        return prev.filter(card => card.oracle_id !== oracleId);
       }
+    } catch (error) {
+      console.error("Failed to refresh inventory:", error);
+    }
+  };
 
-      return prev.map(card =>
+  const handleQuantityChange = (oracleId: string, quantity: number) => {
+    setCards(prev =>
+      prev.map(card =>
         card.oracle_id === oracleId
           ? { ...card, quantity }
           : card
-      );
-    });
+      )
+    );
 
     setSelectedCard(prev =>
-      prev && prev.oracle_id === oracleId
+      prev?.oracle_id === oracleId
         ? { ...prev, quantity }
         : prev
     );
@@ -389,7 +400,7 @@ export default function Page() {
             setSelectedCard(null);
           }}
           onUpdatePreference={handleUpdatePreference}
-          onQuantityChange={handleQuantityChange}
+          onQuantityChange={refreshCards}
         />
       )}
     </div>
