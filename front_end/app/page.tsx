@@ -217,6 +217,25 @@ export default function Page() {
     setIsDetailModalOpen(true);
   };
 
+  const handleQuantityChange = (oracleId: string, quantity: number) => {
+    setCards(prev =>
+      quantity === 0
+        ? prev.filter(card => card.oracle_id !== oracleId)
+        : prev.map(card =>
+            card.oracle_id === oracleId
+              ? { ...card, quantity }
+              : card
+          )
+    );
+
+    // Keep the selected card in sync with the modal
+    setSelectedCard(prev =>
+      prev && prev.oracle_id === oracleId
+        ? { ...prev, quantity }
+        : prev
+    );
+  };
+
   const handleUpdatePreference = async (oracleId: string, preference: string, title: string, notes: string) => {
     try {
       
@@ -359,6 +378,7 @@ export default function Page() {
             setSelectedCard(null);
           }}
           onUpdatePreference={handleUpdatePreference}
+          onQuantityChange={handleQuantityChange}
         />
       )}
     </div>

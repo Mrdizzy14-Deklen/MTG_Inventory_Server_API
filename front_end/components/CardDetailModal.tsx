@@ -31,6 +31,7 @@ interface CardDetailModalProps {
     notes: string
   ) => Promise<void>;
   currentPreference?: any;
+  onQuantityChange?: (oracleId: string, quantity: number) => void;
 }
 
 type PreferenceType = 'For Trade' | 'Looking For' | 'Not For Trade' | null;
@@ -100,13 +101,17 @@ export function CardDetailModal({
   const isPreferenceSelected = selectedPreference !== null;
 
   const handleIncrement = async () => {
-    setLocalQuantity((prev) => prev + 1);
+    const newQuantity = localQuantity + 1;
+    setLocalQuantity(newQuantity);
     setIsUpdatingQuantity(true);
     try {
       await addCard({ name: displayName, quantity: 1 });
+      if (card.oracle_id) {
+        onQuantityChange?.(card.oracle_id!, newQuantity);
+      }
     } catch (error) {
       console.error('Failed to add card:', error);
-      setLocalQuantity((prev) => Math.max(0, prev - 1)); // Revert on failure
+      setLocalQuantity(localQuantity); // Revert on failure
     } finally {
       setIsUpdatingQuantity(false);
     }
@@ -114,13 +119,17 @@ export function CardDetailModal({
 
   const handleDecrement = async () => {
     if (localQuantity <= 0) return;
-    setLocalQuantity((prev) => prev - 1);
+    const newQuantity = localQuantity - 1;
+    setLocalQuantity(newQuantity);
     setIsUpdatingQuantity(true);
     try {
       await removeCard({ name: displayName, quantity: 1 });
+      if (card.oracle_id) {
+        onQuantityChange?.(card.oracle_id!, newQuantity);
+      }
     } catch (error) {
       console.error('Failed to remove card:', error);
-      setLocalQuantity((prev) => prev + 1); // Revert on failure
+      setLocalQuantity(localQuantity);
     } finally {
       setIsUpdatingQuantity(false);
     }
