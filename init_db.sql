@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS card_rankings (
 
     PRIMARY KEY (user_id, oracle_id),
     CONSTRAINT ranking_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-	CONSTRAINT ranking_card FOREIGN KEY (oracle_id) REFERENCES ref_cards(oracle_id)
+	CONSTRAINT ranking_card FOREIGN KEY (oracle_id) REFERENCES ref_cards(oracle_id),
 
     INDEX idx_card_rankings_user_rating (user_id, rating)
 );
