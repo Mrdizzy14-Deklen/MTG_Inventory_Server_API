@@ -8,6 +8,8 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { X } from 'lucide-react';
 
+import { addCard, removeCard } from '@/lib/mtg-client';
+
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'https://vm.deklenn.dev';
 
 export interface Card {
@@ -44,9 +46,15 @@ export function CardDetailModal({
   const [title, setTitle] = useState('');
   const [notes, setNotes] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-
+  
+  const [localQuantity, setLocalQuantity] = useState(card.quantity || 0);
+  const [isUpdatingQuantity, setIsUpdatingQuantity] = useState(false);
+  
   useEffect(() => {
     if (isOpen) {
+
+      setLocalQuantity(card.quantity || 0);
+      
       if (currentPreference) {
 
         const reverseEnumMap: Record<string, string> = {
@@ -80,7 +88,6 @@ export function CardDetailModal({
     if (!canSubmit || !card.oracle_id) return;
     setIsLoading(true);
     try {
-      // Pass an empty string if null to trigger the delete logic in page.tsx
       await onUpdatePreference(card.oracle_id, selectedPreference || '', title, notes);
       onClose();
     } finally {
@@ -88,10 +95,38 @@ export function CardDetailModal({
     }
   };
 
-  if (!isOpen) return null;
 
   const isOwned = (card.quantity || 0) > 0;
   const isPreferenceSelected = selectedPreference !== null;
+
+  const handleIncrement = async () => {
+    setLocalQuantity((prev) => prev + 1);
+    setIsUpdatingQuantity(true);
+    try {
+      await addCard({ name: displayName, quantity: 1 });
+    } catch (error) {
+      console.error('Failed to add card:', error);
+      setLocalQuantity((prev) => Math.max(0, prev - 1)); // Revert on failure
+    } finally {
+      setIsUpdatingQuantity(false);
+    }
+  };
+
+  const handleDecrement = async () => {
+    if (localQuantity <= 0) return;
+    setLocalQuantity((prev) => prev - 1);
+    setIsUpdatingQuantity(true);
+    try {
+      await removeCard({ name: displayName, quantity: 1 });
+    } catch (error) {
+      console.error('Failed to remove card:', error);
+      setLocalQuantity((prev) => prev + 1); // Revert on failure
+    } finally {
+      setIsUpdatingQuantity(false);
+    }
+  };
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
@@ -134,11 +169,35 @@ export function CardDetailModal({
               Scryfall Page
             </a>
 
-            {isOwned && (
-              <div className="mt-2 text-center text-sm font-semibold text-indigo-400">
-                Quantity Owned: {card.quantity}
+            {/* Contiguous Quantity Adjuster */}
+            <div className="mt-6 flex items-center h-10 w-full rounded-md border border-border overflow-hidden">
+              <button
+                onClick={handleDecrement}
+                disabled={localQuantity === 0 || isUpdatingQuantity}
+                className={`flex-1 h-full flex items-center justify-center font-bold text-xl transition-colors disabled:opacity-50 ${
+                  localQuantity > 0
+                    ? 'bg-red-500 hover:bg-red-600 text-white cursor-pointer'
+                    : 'bg-muted text-muted-foreground cursor-not-allowed'
+                }`}
+                aria-label="Decrease quantity"
+              >
+                -
+              </button>
+              
+              <div className="flex-[1.5] h-full flex items-center justify-center font-semibold bg-background text-foreground border-x border-border">
+                {localQuantity}
               </div>
-            )}
+              
+              <button
+                onClick={handleIncrement}
+                disabled={isUpdatingQuantity}
+                className="flex-1 h-full flex items-center justify-center font-bold text-xl bg-green-500 hover:bg-green-600 text-white transition-colors disabled:opacity-50 cursor-pointer"
+                aria-label="Increase quantity"
+              >
+                +
+              </button>
+            </div>
+            
           </div>
 
           {/* Trade Preference Panel */}

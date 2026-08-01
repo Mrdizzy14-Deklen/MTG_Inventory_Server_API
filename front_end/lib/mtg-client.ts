@@ -145,6 +145,32 @@ export async function fetchPreferences(): Promise<any[]> {
   }
 }
 
+export interface CardInput {
+  name: string;
+  quantity: number;
+}
+
+export interface CardResponse {
+  status: 'success' | 'error';
+  message?: string;
+  errors?: string[];
+}
+
+export async function addCard(card: CardInput): Promise<CardResponse> {
+  console.log(JSON.stringify(card));
+  return fetchWithAuth('/add_card', {
+    method: "POST",
+    body: JSON.stringify( card ),
+  });
+}
+
+export async function removeCard(card: CardInput): Promise<CardResponse> {
+  return fetchWithAuth('/remove_card', {
+    method: "POST",
+    body: JSON.stringify( card ),
+  });
+}
+
 export interface BulkCardInput {
   name: string;
   quantity: number;
@@ -170,3 +196,4 @@ export async function removeBulk(cards: BulkCardInput[]): Promise<BulkResponse> 
     body: JSON.stringify({ cards }),
   });
 }
+
