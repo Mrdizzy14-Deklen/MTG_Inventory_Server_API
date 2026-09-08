@@ -7,7 +7,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { X } from 'lucide-react';
-import { blake2s } from '@noble/hashes/blake2s';
+import { blake2s } from '@noble/hashes/blake2.js';
 
 import { addCard, removeCard } from '@/lib/mtg-client';
 
