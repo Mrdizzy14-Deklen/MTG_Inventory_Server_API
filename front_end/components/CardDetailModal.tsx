@@ -7,6 +7,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { X } from 'lucide-react';
+import { blake2s } from '@noble/hashes/blake2s';
 
 import { addCard, removeCard } from '@/lib/mtg-client';
 
@@ -88,6 +89,8 @@ export function CardDetailModal({
   const displayName = card.card_name || card.name || 'Unknown Card';
   const isClearingPreference = selectedPreference === null && currentPreference !== undefined;
   const canSubmit = selectedPreference !== null || isClearingPreference;
+  const txt = new TextEncoder();
+  const pile = blake2s(card.oracle_id, { personalization: txt.encode('utf-8'), out: 4 });
 
   const handleUpdatePreference = async () => {
     if (!canSubmit || !card.oracle_id) return;
@@ -147,7 +150,7 @@ export function CardDetailModal({
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
       <div className="bg-card rounded-lg border border-border w-full max-w-4xl max-h-[90vh] overflow-y-auto">
         <div className="flex justify-between items-start p-6 border-b border-border">
-          <h2 className="text-2xl font-bold text-foreground">{displayName}</h2>
+          <h2 className="text-2xl font-bold text-foreground">{displayName} {pile}</h2>
           <button
             onClick={onClose}
             className="text-muted-foreground hover:text-foreground transition-colors"
