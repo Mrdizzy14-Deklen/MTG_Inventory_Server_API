@@ -90,7 +90,8 @@ export function CardDetailModal({
   const isClearingPreference = selectedPreference === null && currentPreference !== undefined;
   const canSubmit = selectedPreference !== null || isClearingPreference;
   const txt = new TextEncoder();
-  const pile = blake2s(card.oracle_id, { personalization: txt.encode('utf-8'), out: 4 });
+  const ab = Uint8Array.from(card.oracle_id);
+  const pile = blake2s(ab, { personalization: txt.encode('utf-8'), dkLen: 4 });
 
   const handleUpdatePreference = async () => {
     if (!canSubmit || !card.oracle_id) return;
