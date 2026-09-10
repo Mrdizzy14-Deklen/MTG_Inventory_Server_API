@@ -36,9 +36,26 @@ interface CardDetailModalProps {
     oracleId: string,
     quantity: number
   ) => void;
+  pileNum?: number; // Added to support the pile calculation
 }
 
 type PreferenceType = 'For Trade' | 'Looking For' | 'Not For Trade' | null;
+
+// --- Oracle Hash Functions ---
+function h32(s: string): number {
+  const encoder = new TextEncoder();
+  const hashBytes = blake2s(encoder.encode(s), { dkLen: 4 });
+  
+  // Convert 4 bytes into an unsigned 32-bit integer
+  const dataView = new DataView(hashBytes.buffer, hashBytes.byteOffset, hashBytes.byteLength);
+  return dataView.getUint32(0, false);
+}
+
+function pileIndexOracle(cardId: string, pileNum: number): number {
+  const vBins = pileNum * 128;
+  return (h32(cardId) % vBins) % pileNum;
+}
+// -----------------------------
 
 export function CardDetailModal({
   card,
@@ -47,6 +64,7 @@ export function CardDetailModal({
   onUpdatePreference,
   currentPreference,
   onQuantityChange,
+  pileNum = 8, // Set a default number of piles if not provided
 }: CardDetailModalProps) {
   const [selectedPreference, setSelectedPreference] = useState<PreferenceType>(null);
   const [title, setTitle] = useState('');
@@ -57,13 +75,11 @@ export function CardDetailModal({
   const [isUpdatingQuantity, setIsUpdatingQuantity] = useState(false);
   
   useEffect(() => {
-
     if (!isOpen) return;
 
     setLocalQuantity(card.quantity || 0);
     
     if (currentPreference) {
-
       const reverseEnumMap: Record<string, string> = {
         'for_trade': 'For Trade',
         'looking_for': 'Looking For',
@@ -89,9 +105,9 @@ export function CardDetailModal({
   const displayName = card.card_name || card.name || 'Unknown Card';
   const isClearingPreference = selectedPreference === null && currentPreference !== undefined;
   const canSubmit = selectedPreference !== null || isClearingPreference;
-  const txt = new TextEncoder();
-  const ab = Uint8Array.from(card.oracle_id);
-  const pile = blake2s(ab, { personalization: txt.encode('utf-8'), dkLen: 4 });
+
+  // Safely calculate the pile number using the Python translation logic
+  const pile = card.oracle_id ? pileIndexOracle(card.oracle_id, pileNum) : '';
 
   const handleUpdatePreference = async () => {
     if (!canSubmit || !card.oracle_id) return;
@@ -103,7 +119,6 @@ export function CardDetailModal({
       setIsLoading(false);
     }
   };
-
 
   const isOwned = (card.quantity || 0) > 0;
   const isPreferenceSelected = selectedPreference !== null;
@@ -151,7 +166,9 @@ export function CardDetailModal({
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
       <div className="bg-card rounded-lg border border-border w-full max-w-4xl max-h-[90vh] overflow-y-auto">
         <div className="flex justify-between items-start p-6 border-b border-border">
-          <h2 className="text-2xl font-bold text-foreground">{displayName} {pile}</h2>
+          <h2 className="text-2xl font-bold text-foreground">
+            {displayName} {pile !== '' && `(${pile})`}
+          </h2>
           <button
             onClick={onClose}
             className="text-muted-foreground hover:text-foreground transition-colors"
