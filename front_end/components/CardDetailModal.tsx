@@ -139,7 +139,7 @@ export function CardDetailModal({
   const canSubmit = selectedPreference !== null || isClearingPreference;
 
   // Safely calculate the pile number using the Python translation logic
-  const pile = card.oracle_id ? pileIndexOracle(card.oracle_id, pileNum) : '';
+  const pile = card.oracle_id ? pileIndexOracle(card.oracle_id, pileNum) + 1 : '';
 
   const handleUpdatePreference = async () => {
     if (!canSubmit || !card.oracle_id) return;
