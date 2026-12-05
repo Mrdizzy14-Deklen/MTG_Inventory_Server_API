@@ -110,3 +110,32 @@ CREATE TABLE IF NOT EXISTS card_rank_comparisons (
     INDEX idx_comparison_user_pair (user_id, card_a_oracle_id, card_b_oracle_id),
     INDEX idx_comparison_user_date (user_id, created_at)
 );
+
+-- 2026-12-04
+CREATE TABLE IF NOT EXISTS ref_printings (
+    scryfall_id VARCHAR(36) NOT NULL,
+    oracle_id VARCHAR(36) NOT NULL,
+    set_code VARCHAR(10) NOT NULL,
+    set_name VARCHAR(255) NOT NULL,
+    collector_number VARCHAR(20) NOT NULL,
+    rarity VARCHAR(20) NOT NULL,
+    released_at DATE,
+    lang VARCHAR(5) NOT NULL DEFAULT 'en',
+    image_uri VARCHAR(512),
+    scryfall_uri VARCHAR(512),
+
+    PRIMARY KEY (scryfall_id),
+    CONSTRAINT printing_card FOREIGN KEY (oracle_id) REFERENCES ref_cards(oracle_id),
+    INDEX idx_printings_oracle (oracle_id),
+    INDEX idx_printings_set_number (set_code, collector_number)
+);
+
+-- 2026-12-04
+ALTER TABLE inventory
+    ADD COLUMN scryfall_id VARCHAR(36) DEFAULT NULL AFTER oracle_id,
+    ADD COLUMN printing_key VARCHAR(36) AS (COALESCE(scryfall_id, '')) STORED,
+    ADD CONSTRAINT card_printing FOREIGN KEY (scryfall_id) REFERENCES ref_printings(scryfall_id),
+    ADD CONSTRAINT user_card_printing UNIQUE (user_id, oracle_id, printing_key);
+
+-- 2026-12-04
+ALTER TABLE inventory DROP INDEX user_card_id;

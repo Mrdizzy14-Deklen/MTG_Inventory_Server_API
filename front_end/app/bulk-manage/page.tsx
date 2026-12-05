@@ -5,7 +5,19 @@ import Link from 'next/link';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { ChevronLeft, Check, X } from 'lucide-react';
-import { addBulk, removeBulk } from '@/lib/mtg-client';
+import { addBulk, removeBulk, BulkCardInput } from '@/lib/mtg-client';
+
+const LINE_PATTERN = /^(?:(\d+)x?\s+)?(.+?)(?:\s+\(([A-Za-z0-9]+)\)(?:\s+(\S+))?)?(?:\s+\*[A-Za-z]+\*)?$/;
+
+function formatNotFoundError(message: string, action: 'Import' | 'Removal'): string[] {
+  const match = message.match(/(Cards|Printings) not found in database:(.*)$/);
+  if (!match) return [message];
+
+  return [
+    `${action} aborted. The following ${match[1].toLowerCase()} were not found:`,
+    ...match[2].split(',').map((c: string) => c.trim()),
+  ];
+}
 
 export default function BulkManagePage() {
   const [cardNames, setCardNames] = useState('');
@@ -17,24 +29,15 @@ export default function BulkManagePage() {
   });
   const [isLoading, setIsLoading] = useState(false);
 
-  const parseInputToCards = () => {
+  const parseInputToCards = (): BulkCardInput[] => {
     return cardNames.split('\n').filter(line => line.trim() !== '').map(line => {
-      const trimmedLine = line.trim();
-      const firstSpaceIndex = trimmedLine.indexOf(' ');
-      
-      const firstPart = trimmedLine.substring(0, firstSpaceIndex);
-      const isQuantity = firstPart.length > 0 && /^\d+$/.test(firstPart);
+      const [, quantity, name, setCode, collectorNumber] = line.trim().match(LINE_PATTERN)!;
 
-      if (isQuantity && firstSpaceIndex !== -1) {
-        return {
-          name: trimmedLine.substring(firstSpaceIndex + 1).trim(),
-          quantity: parseInt(firstPart, 10)
-        };
-      }
-      
       return {
-        name: trimmedLine,
-        quantity: 1
+        name: name.trim(),
+        quantity: quantity ? parseInt(quantity, 10) : 1,
+        set_code: setCode?.toLowerCase(),
+        collector_number: collectorNumber,
       };
     });
   };
@@ -60,19 +63,11 @@ export default function BulkManagePage() {
       }
     } catch (error: any) {
       console.error('Add bulk failed:', error);
-      
-      let errorMessages = [error.message || 'Failed to connect to server'];
-      
-      if (error.message && error.message.includes('Cards not found in database:')) {
-        const parts = error.message.split('Cards not found in database:');
-        const cardsList = parts[1].split(',').map((c: string) => c.trim());
-        errorMessages = [
-          'Import aborted. The following cards were not found:',
-          ...cardsList
-        ];
-      }
 
-      setFeedback({ type: 'error', errors: errorMessages });
+      setFeedback({
+        type: 'error',
+        errors: formatNotFoundError(error.message || 'Failed to connect to server', 'Import'),
+      });
     } finally {
       setIsLoading(false);
     }
@@ -99,19 +94,11 @@ export default function BulkManagePage() {
       }
     } catch (error: any) {
       console.error('Remove bulk failed:', error);
-      
-      let errorMessages = [error.message || 'Failed to connect to server'];
-      
-      if (error.message && error.message.includes('Cards not found in database:')) {
-        const parts = error.message.split('Cards not found in database:');
-        const cardsList = parts[1].split(',').map((c: string) => c.trim());
-        errorMessages = [
-          'Removal aborted. The following cards were not found:',
-          ...cardsList
-        ];
-      }
 
-      setFeedback({ type: 'error', errors: errorMessages });
+      setFeedback({
+        type: 'error',
+        errors: formatNotFoundError(error.message || 'Failed to connect to server', 'Removal'),
+      });
     } finally {
       setIsLoading(false);
     }
@@ -138,11 +125,12 @@ export default function BulkManagePage() {
         <div className="bg-card border border-border rounded-lg p-8 space-y-6">
           <p className="text-muted-foreground">
             Enter card names (one per line) to add or remove from your collection.
+            Optionally add a quantity, set code and collector number to record a specific printing.
           </p>
 
           {/* Textarea */}
           <Textarea
-            placeholder="Enter card names here (one per line)&#10;Example:&#10;Black Lotus&#10;Lightning Bolt&#10;Counterspell"
+            placeholder="Enter card names here (one per line)&#10;Example:&#10;Black Lotus&#10;4 Lightning Bolt&#10;2 Sol Ring (C21) 263&#10;Counterspell (MH2)"
             value={cardNames}
             onChange={(e) => setCardNames(e.target.value)}
             disabled={isLoading}

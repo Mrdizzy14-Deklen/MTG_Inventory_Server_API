@@ -381,7 +381,12 @@ def get_ranked_inventory(cursor, user_id: int):
             cr.wins,
             cr.losses
 
-        FROM inventory i
+        FROM (
+            SELECT user_id, oracle_id, CAST(SUM(quantity) AS SIGNED) AS quantity
+            FROM inventory
+            WHERE user_id = %s
+            GROUP BY user_id, oracle_id
+        ) i
 
         JOIN ref_cards r
             ON r.oracle_id = i.oracle_id
@@ -390,8 +395,7 @@ def get_ranked_inventory(cursor, user_id: int):
             ON cr.user_id = i.user_id
             AND cr.oracle_id = i.oracle_id
 
-        WHERE i.user_id = %s
-          AND i.quantity > 0
+        WHERE i.quantity > 0
 
         ORDER BY
             cr.rating DESC,
@@ -713,9 +717,196 @@ def login_user(request: UserLoginRequest):
 class CardRequest(BaseModel):
     name: str
     quantity: int = 1
+    set_code: Optional[str] = None
+    collector_number: Optional[str] = None
 
 class BulkCardRequest(BaseModel):
     cards: List[CardRequest]
+
+def group_card_requests(cards: List[CardRequest]):
+
+    grouped = {}
+    for card in cards:
+
+        set_code = (card.set_code or '').strip().lower() or None
+        number = (card.collector_number or '').strip() or None
+
+        key = (card.name, set_code, number if set_code else None)
+        grouped[key] = grouped.get(key, 0) + card.quantity
+
+    return grouped
+
+def card_label(name: str, set_code: Optional[str], number: Optional[str]):
+
+    label = name
+    if set_code:
+        label += f" ({set_code.upper()})"
+    if number:
+        label += f" {number}"
+
+    return label
+
+def resolve_card_requests(cursor, grouped: dict):
+
+    names = list({name for name, _, _ in grouped})
+    placeholders = ', '.join(['%s'] * len(names))
+
+    cursor.execute(
+        f"""
+        SELECT card_name, oracle_id
+        FROM ref_cards
+        WHERE card_name IN ({placeholders})
+        """,
+        tuple(names)
+    )
+    ref_map = {row['card_name']: row['oracle_id'] for row in cursor.fetchall()}
+
+    missing_cards = [name for name in names if name not in ref_map]
+
+    if missing_cards:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Cards not found in database: {', '.join(missing_cards)}"
+        )
+
+    set_requests = [(ref_map[name], set_code) for name, set_code, _ in grouped if set_code]
+    printings = {}
+
+    if set_requests:
+
+        oracle_ids = list({oracle_id for oracle_id, _ in set_requests})
+        set_codes = list({set_code for _, set_code in set_requests})
+
+        cursor.execute(
+            f"""
+            SELECT scryfall_id, oracle_id, set_code, collector_number
+            FROM ref_printings
+            WHERE oracle_id IN ({', '.join(['%s'] * len(oracle_ids))})
+              AND set_code IN ({', '.join(['%s'] * len(set_codes))})
+            ORDER BY lang = 'en' DESC, CAST(collector_number AS UNSIGNED), collector_number
+            """,
+            tuple(oracle_ids + set_codes)
+        )
+
+        for row in cursor.fetchall():
+            printings.setdefault((row['oracle_id'], row['set_code']), []).append(row)
+
+    resolved = []
+    missing_printings = []
+
+    for (name, set_code, number), qty in grouped.items():
+
+        oracle_id = ref_map[name]
+        scryfall_id = None
+
+        if set_code:
+
+            matches = [
+                printing for printing in printings.get((oracle_id, set_code), [])
+                if number is None or printing['collector_number'] == number
+            ]
+
+            if not matches:
+                missing_printings.append(card_label(name, set_code, number))
+                continue
+
+            # Without a collector number this is the lowest-numbered printing in the set
+            scryfall_id = matches[0]['scryfall_id']
+
+        resolved.append((oracle_id, scryfall_id, qty))
+
+    if missing_printings:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Printings not found in database: {', '.join(missing_printings)}"
+        )
+
+    return resolved
+
+def add_to_inventory(cursor, user_id: int, resolved):
+
+    cursor.executemany(
+        """
+        INSERT INTO inventory (user_id, oracle_id, scryfall_id, quantity)
+        VALUES (%s, %s, %s, %s)
+        ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)
+        """,
+        [(user_id, oracle_id, scryfall_id, qty) for oracle_id, scryfall_id, qty in resolved]
+    )
+
+def take_from_inventory(cursor, user_id: int, cards: List[CardRequest], partial: bool = True):
+
+    grouped = group_card_requests(cards)
+    names = list({name for name, _, _ in grouped})
+
+    if not names:
+        return [], []
+
+    placeholders = ', '.join(['%s'] * len(names))
+
+    cursor.execute(
+        f"""
+        SELECT i.id, r.card_name, i.oracle_id, i.scryfall_id, i.quantity, p.set_code, p.collector_number
+        FROM inventory i
+        JOIN ref_cards r ON i.oracle_id = r.oracle_id
+        LEFT JOIN ref_printings p ON i.scryfall_id = p.scryfall_id
+        WHERE i.user_id = %s AND r.card_name IN ({placeholders})
+        ORDER BY i.scryfall_id IS NOT NULL, i.id DESC
+        FOR UPDATE
+        """,
+        tuple([user_id] + names)
+    )
+    rows = cursor.fetchall()
+    remaining = {row['id']: row['quantity'] for row in rows}
+
+    taken = {}
+    short = []
+
+    for (name, set_code, number), qty in sorted(grouped.items(), key=lambda item: item[0][1] is None):
+
+        if qty <= 0:
+            continue
+
+        candidates = [
+            row for row in rows
+            if row['card_name'] == name
+            and (set_code is None or row['set_code'] == set_code)
+            and (number is None or row['collector_number'] == number)
+        ]
+
+        if sum(remaining[row['id']] for row in candidates) < qty:
+
+            short.append(card_label(name, set_code, number))
+
+            if not partial:
+                continue
+
+        for row in candidates:
+
+            amount = min(qty, remaining[row['id']])
+            if amount <= 0:
+                continue
+
+            remaining[row['id']] -= amount
+            key = (row['oracle_id'], row['scryfall_id'])
+            taken[key] = taken.get(key, 0) + amount
+            qty -= amount
+
+            if qty == 0:
+                break
+
+    changed = [row for row in rows if remaining[row['id']] != row['quantity']]
+
+    to_delete = [(row['id'],) for row in changed if remaining[row['id']] == 0]
+    to_update = [(remaining[row['id']], row['id']) for row in changed if remaining[row['id']] > 0]
+
+    if to_delete:
+        cursor.executemany("DELETE FROM inventory WHERE id = %s", to_delete)
+
+    if to_update:
+        cursor.executemany("UPDATE inventory SET quantity = %s WHERE id = %s", to_update)
+
+    return [(oracle_id, scryfall_id, qty) for (oracle_id, scryfall_id), qty in taken.items()], short
 
 # Fetch a user's entire inventory
 @api_router.get("/get_inventory")
@@ -730,17 +921,31 @@ def get_inventory(user_id: int = Depends(JWT_get_user)):
                 SELECT 
                     r.oracle_id, r.card_name, r.type_line, r.mana_cost, 
                     r.rarity, r.text_box, r.power, r.toughness, 
-                    r.w, r.u, r.b, r.r, r.g, 
-                    i.quantity 
+                    r.w, r.u, r.b, r.r, r.g,
+                    i.quantity, i.scryfall_id, p.set_code, p.set_name, p.collector_number
                 FROM inventory i
                 JOIN ref_cards r ON i.oracle_id = r.oracle_id
+                LEFT JOIN ref_printings p ON i.scryfall_id = p.scryfall_id
                 WHERE i.user_id = %s
+                ORDER BY i.scryfall_id IS NOT NULL, p.released_at DESC
                 """,
                 (user_id,)
             )
-            items = cursor.fetchall()
 
-            return {"status": "success", "inventory": items}
+            items = {}
+            for row in cursor.fetchall():
+
+                printing = {
+                    key: row.pop(key)
+                    for key in ('scryfall_id', 'set_code', 'set_name', 'collector_number')
+                }
+                printing['quantity'] = row['quantity']
+
+                item = items.setdefault(row['oracle_id'], {**row, 'quantity': 0, 'printings': []})
+                item['quantity'] += printing['quantity']
+                item['printings'].append(printing)
+
+            return {"status": "success", "inventory": list(items.values())}
         
         except Exception as e:
             print(f"Inventory fetch failed: {e}")
@@ -753,55 +958,32 @@ def get_inventory(user_id: int = Depends(JWT_get_user)):
 @api_router.post("/add_card")
 def add_card(request: CardRequest, user_id: int = Depends(JWT_get_user)):
 
+    if request.quantity < 1:
+        raise HTTPException(status_code=400, detail="Quantity must be at least 1.")
+
+    grouped = group_card_requests([request])
+    label = card_label(*next(iter(grouped)))
+
     db = get_db()
     with db.cursor(dictionary=True) as cursor:
         try:
 
-            if request.quantity < 1:
-                raise HTTPException(status_code=400, detail="Quantity must be at least 1.")
-
-            # Find card in reference table
-            cursor.execute(
-                """
-                SELECT * 
-                FROM ref_cards 
-                WHERE card_name = %s 
-                LIMIT 1
-                """, 
-                (request.name,)
-            )
-            ref_entry = cursor.fetchone()
-
-            if not ref_entry:
-                raise HTTPException(status_code=400, detail=f"Card '{request.name}' not found.")
-            
-            oracle_id = ref_entry['oracle_id']
-
-            cursor.execute(
-                """
-                INSERT INTO inventory (
-                user_id, 
-                oracle_id, 
-                quantity
-                ) 
-                VALUES (%s, %s, %s)
-                ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)
-                """, 
-                (
-                user_id,
-                oracle_id,
-                request.quantity
-            ))
+            resolved = resolve_card_requests(cursor, grouped)
+            add_to_inventory(cursor, user_id, resolved)
 
             db.commit()
 
-            print_notify(f"User {user_id} added {request.quantity}x '{request.name}' to inventory.")
+            print_notify(f"User {user_id} added {request.quantity}x '{label}' to inventory.")
 
             return {
                 "status": "success",
-                "message": f"Added {request.quantity}x '{request.name}' to inventory for user {user_id}."
+                "message": f"Added {request.quantity}x '{label}' to inventory for user {user_id}."
             }
-        
+
+        except HTTPException:
+            db.rollback()
+            raise
+
         except Exception as e:
 
             db.rollback()
@@ -809,7 +991,7 @@ def add_card(request: CardRequest, user_id: int = Depends(JWT_get_user)):
             print(f"Add card failed: {e}")
 
             raise HTTPException(status_code=500, detail="Database update failed.")
-        
+
         finally:
             db.close()
 
@@ -817,54 +999,27 @@ def add_card(request: CardRequest, user_id: int = Depends(JWT_get_user)):
 @api_router.post("/remove_card")
 def remove_card(request: CardRequest, user_id: int = Depends(JWT_get_user)):
 
+    label = card_label(*next(iter(group_card_requests([request]))))
+
     db = get_db()
     with db.cursor(dictionary=True) as cursor:
         try:
 
-            # Get current quantity
-            cursor.execute(
-                """
-                SELECT i.oracle_id, i.quantity 
-                FROM inventory i
-                JOIN ref_cards r ON i.oracle_id = r.oracle_id
-                WHERE r.card_name = %s AND i.user_id = %s
-                """, 
-                (request.name, user_id)
-            )
-            item = cursor.fetchone()
+            taken, _ = take_from_inventory(cursor, user_id, [request])
+            removed = sum(qty for _, _, qty in taken)
 
-            if not item:
+            if removed == 0:
                 raise HTTPException(status_code=404, detail="Card not found in your inventory.")
-
-            current_qty = item['quantity']
-            oracle_id = item['oracle_id']
-
-            # Check if need to remove row
-            if current_qty <= request.quantity:
-
-                cursor.execute(
-                    """
-                    DELETE FROM inventory 
-                    WHERE user_id = %s AND oracle_id = %s
-                    """,
-                    (user_id, oracle_id)
-                )
-
-                message = f"Removed all copies of '{request.name}' from inventory."
-                print_notify(f"User {user_id} removed all copies of '{request.name}' from inventory.")
-
-            else:
-                cursor.execute(
-                    "UPDATE inventory SET quantity = quantity - %s WHERE user_id = %s AND oracle_id = %s",
-                    (request.quantity, user_id, oracle_id)
-                )
-
-                message = f"Removed {request.quantity}x '{request.name}'. New total: {current_qty - request.quantity}."
-                print_notify(f"User {user_id} removed {request.quantity}x '{request.name}' from inventory. New total: {current_qty - request.quantity}.")
 
             db.commit()
 
-            return {"status": "success", "message": message}
+            print_notify(f"User {user_id} removed {removed}x '{label}' from inventory.")
+
+            return {"status": "success", "message": f"Removed {removed}x '{label}' from inventory."}
+
+        except HTTPException:
+            db.rollback()
+            raise
 
         except Exception as e:
 
@@ -873,7 +1028,7 @@ def remove_card(request: CardRequest, user_id: int = Depends(JWT_get_user)):
             print(f"Remove card failed: {e}")
 
             raise HTTPException(status_code=500, detail="Database update failed.")
-        
+
         finally:
             db.close()
 
@@ -881,66 +1036,30 @@ def remove_card(request: CardRequest, user_id: int = Depends(JWT_get_user)):
 @api_router.post("/add_bulk")
 def add_bulk(request: BulkCardRequest, user_id: int = Depends(JWT_get_user)):
 
+    grouped = group_card_requests(request.cards)
+
+    if not grouped:
+        return {"status": "success", "message": "No cards provided."}
+
     db = get_db()
     with db.cursor(dictionary=True) as cursor:
         try:
 
-            card_quantities = {}
-            for card in request.cards:
-                card_quantities[card.name] = card_quantities.get(card.name, 0) + card.quantity
-            
-            card_names = list(card_quantities.keys())
-
-            if not card_names:
-                return {"status": "success", "message": "No cards provided."}
-
-            placeholders = ', '.join(['%s'] * len(card_names))
-            
-            cursor.execute(
-                f"""
-                SELECT card_name, oracle_id 
-                FROM ref_cards 
-                WHERE card_name IN ({placeholders})
-                """, 
-                tuple(card_names))
-            ref_map = {row['card_name']: row['oracle_id'] for row in cursor.fetchall()}
-
-            missing_cards = [name for name in card_names if name not in ref_map]
-
-            if missing_cards:
-                raise HTTPException(
-                    status_code=404, 
-                    detail=f"Import aborted. Cards not found in database: {', '.join(missing_cards)}"
-                )
-
-            insert_data = []
-            total_cards_added = 0
-            
-            for name, qty in card_quantities.items():
-
-                if name in ref_map:
-
-                    insert_data.append((user_id, ref_map[name], qty))
-                    total_cards_added += qty
-
-            if not insert_data:
-                 return {"status": "success", "message": "No valid cards found to add."}
-            
-            cursor.executemany(
-                """
-                INSERT INTO inventory (user_id, oracle_id, quantity) 
-                VALUES (%s, %s, %s)
-                ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)
-                """, 
-                insert_data
-            )
+            resolved = resolve_card_requests(cursor, grouped)
+            add_to_inventory(cursor, user_id, resolved)
 
             db.commit()
+
+            total_cards_added = sum(qty for _, _, qty in resolved)
 
             print_notify(f"User {user_id} added {total_cards_added} cards in bulk.")
 
             return {"status": "success", "message": f"Added {total_cards_added} cards."}
-        
+
+        except HTTPException:
+            db.rollback()
+            raise
+
         except Exception as e:
 
             db.rollback()
@@ -948,7 +1067,7 @@ def add_bulk(request: BulkCardRequest, user_id: int = Depends(JWT_get_user)):
             print(f"Bulk add failed: {e}")
 
             raise HTTPException(status_code=500, detail="Database update failed.")
-        
+
         finally:
             db.close()
 
@@ -956,72 +1075,19 @@ def add_bulk(request: BulkCardRequest, user_id: int = Depends(JWT_get_user)):
 @api_router.post("/remove_bulk")
 def remove_bulk(request: BulkCardRequest, user_id: int = Depends(JWT_get_user)):
 
-    requested_cards = {}
-    for card in request.cards:
-        requested_cards[card.name] = requested_cards.get(card.name, 0) + card.quantity
-    
-    card_names = list(requested_cards.keys())
-        
-    if not card_names:
+    if not request.cards:
         return {"status": "success", "message": "No cards provided."}
-    
+
     db = get_db()
     with db.cursor(dictionary=True) as cursor:
         try:
 
-            placeholders = ', '.join(['%s'] * len(card_names))
-            
-            params = [user_id] + card_names
-            cursor.execute(
-                f"""
-                SELECT r.card_name, i.oracle_id, i.quantity 
-                FROM inventory i
-                JOIN ref_cards r ON i.oracle_id = r.oracle_id
-                WHERE i.user_id = %s AND r.card_name IN ({placeholders})
-                """, 
-                tuple(params)
-            )
-            current_inventory = cursor.fetchall()
-
-            to_delete = []
-            to_update = []
-            removed_count = 0
-
-            for item in current_inventory:
-
-                name = item['card_name']
-                requested_qty = requested_cards[name]
-                current_qty = item['quantity']
-                oracle_id = item['oracle_id']
-
-                if current_qty <= requested_qty:
-                    to_delete.append((user_id, oracle_id))
-                    removed_count += current_qty
-                else:
-                    to_update.append((requested_qty, user_id, oracle_id))
-                    removed_count += requested_qty
-                
-            if to_delete:
-                cursor.executemany(
-                    """
-                    DELETE FROM inventory 
-                    WHERE user_id = %s AND oracle_id = %s
-                    """, 
-                    to_delete
-                )
-            
-            if to_update:
-                cursor.executemany(
-                    """
-                    UPDATE inventory 
-                    SET quantity = quantity - %s 
-                    WHERE user_id = %s AND oracle_id = %s
-                    """, 
-                    to_update
-                )
+            taken, _ = take_from_inventory(cursor, user_id, request.cards)
 
             db.commit()
-            
+
+            removed_count = sum(qty for _, _, qty in taken)
+
             print_notify(f"User {user_id} removed {removed_count} cards in bulk.")
 
             return {"status": "success", "message": f"Removed {removed_count} cards."}
@@ -1032,16 +1098,14 @@ def remove_bulk(request: BulkCardRequest, user_id: int = Depends(JWT_get_user)):
             print(f"Bulk remove error: {e}")
 
             raise HTTPException(status_code=500, detail="Database update failed.")
-        
+
         finally:
             db.close()
 
 # --- Trade Routes ---
 
-class MoveCardRequest(BaseModel):
-    name: str
+class MoveCardRequest(CardRequest):
     to_username: str
-    quantity: int = 1
 
 class MoveBulkCardRequest(BaseModel):
     to_username: str
@@ -1057,55 +1121,35 @@ class TradePreferenceRequest(BaseModel):
 @api_router.post("/move_card")
 def move_card(request: MoveCardRequest, user_id: int = Depends(JWT_get_user)):
 
-    if check_is_dummy(id=user_id) or check_is_dummy(id=request.to_username):
-        raise ValueError("Dummy users cannot move cards")
+    to_user = username_get_user(request.to_username)
+    if not to_user:
+        raise HTTPException(status_code=400, detail="Recipient not found.")
+
+    if check_is_dummy(id=user_id) or to_user.get('is_dummy'):
+        raise HTTPException(status_code=403, detail="Dummy users cannot move cards.")
+
+    label = card_label(*next(iter(group_card_requests([request]))))
 
     db = get_db()
     with db.cursor(dictionary=True) as cursor:
         try:
 
-            # Get current quantity for from_user
-            cursor.execute(
-                """
-                SELECT i.oracle_id, i.quantity 
-                FROM inventory i
-                JOIN ref_cards r ON i.oracle_id = r.oracle_id
-                WHERE r.card_name = %s AND i.user_id = %s
-                """, 
-                (request.name, user_id)
-            )
-            item_from = cursor.fetchone()
+            taken, short = take_from_inventory(cursor, user_id, [request], partial=False)
 
-            if not item_from or item_from['quantity'] < request.quantity:
+            if short:
                 raise HTTPException(status_code=400, detail="Not enough cards.")
 
-            oracle_id = item_from['oracle_id']
-
-            # Decrement from_user
-            cursor.execute(
-                """
-                UPDATE inventory 
-                SET quantity = quantity - %s 
-                WHERE user_id = %s AND oracle_id = %s
-                """,
-                (request.quantity, user_id, oracle_id)
-            )
-
-            # Increment to_user
-            cursor.execute(
-                """
-                INSERT INTO inventory (user_id, oracle_id, quantity) 
-                VALUES (%s, %s, %s)
-                ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)
-                """, 
-                (username_get_user(request.to_username)['id'], oracle_id, request.quantity)
-            )
+            add_to_inventory(cursor, to_user['id'], taken)
 
             db.commit()
 
-            print_notify(f"Moved {request.quantity}x '{request.name}' from {user_id} to {request.to_username}.")
+            print_notify(f"Moved {request.quantity}x '{label}' from {user_id} to {request.to_username}.")
 
-            return {"status": "success", "message": f"Moved {request.quantity}x '{request.name}' to {request.to_username}."}
+            return {"status": "success", "message": f"Moved {request.quantity}x '{label}' to {request.to_username}."}
+
+        except HTTPException:
+            db.rollback()
+            raise
 
         except Exception as e:
 
@@ -1114,7 +1158,7 @@ def move_card(request: MoveCardRequest, user_id: int = Depends(JWT_get_user)):
             print(f"Trade failed: {e}")
 
             raise HTTPException(status_code=500, detail="Database update failed.")
-        
+
         finally:
             db.close()
 
@@ -1122,86 +1166,35 @@ def move_card(request: MoveCardRequest, user_id: int = Depends(JWT_get_user)):
 @api_router.post("/move_bulk")
 def move_bulk(request: MoveBulkCardRequest, user_id: int = Depends(JWT_get_user)):
 
-    if check_is_dummy(id=user_id) or check_is_dummy(id=request.to_username):
-        raise ValueError("Dummy users cannot move cards")
-
     to_user = username_get_user(request.to_username)
     if not to_user:
         raise HTTPException(status_code=400, detail="Recipient not found.")
-    to_user_id = to_user['id']
 
-    requested_cards = {}
-    for card in request.cards:
-        requested_cards[card.name] = requested_cards.get(card.name, 0) + card.quantity
-    
-    card_names = list(requested_cards.keys())
-    
-    if not card_names:
+    if check_is_dummy(id=user_id) or to_user.get('is_dummy'):
+        raise HTTPException(status_code=403, detail="Dummy users cannot move cards.")
+
+    if not request.cards:
         return {"status": "success", "message": "No cards provided."}
 
     db = get_db()
     with db.cursor(dictionary=True) as cursor:
         try:
 
-            placeholders = ', '.join(['%s'] * len(card_names))
-            
-            params = [user_id] + card_names
-            cursor.execute(
-                f"""
-                SELECT r.card_name, i.oracle_id, i.quantity 
-                FROM inventory i
-                JOIN ref_cards r ON i.oracle_id = r.oracle_id
-                WHERE i.user_id = %s AND r.card_name IN ({placeholders})
-                """, 
-                tuple(params)
-            )
-            current_inventory = cursor.fetchall()
+            taken, _ = take_from_inventory(cursor, user_id, request.cards, partial=False)
 
-            to_decrement = []
-            to_increment = []
-            moved_count = 0
-
-            for item in current_inventory:
-                name = item['card_name']
-                requested_qty = requested_cards[name]
-                available_qty = item['quantity']
-                oracle_id = item['oracle_id']
-
-                # Check if sender has enough cards
-                if available_qty >= requested_qty:
-                    to_decrement.append((requested_qty, user_id, oracle_id))
-                    to_increment.append((to_user_id, oracle_id, requested_qty))
-                    moved_count += requested_qty
-
-            if not to_decrement:
+            if not taken:
                 return {"status": "success", "message": "No cards moved (insufficient quantities)."}
 
-            # Decrement sender
-            cursor.executemany(
-                """
-                UPDATE inventory 
-                SET quantity = quantity - %s 
-                WHERE user_id = %s AND oracle_id = %s
-                """,
-                to_decrement
-            )
-
-            # Increment recipient
-            cursor.executemany(
-                """
-                INSERT INTO inventory (user_id, oracle_id, quantity) 
-                VALUES (%s, %s, %s)
-                ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)
-                """, 
-                to_increment
-            )
+            add_to_inventory(cursor, to_user['id'], taken)
 
             db.commit()
+
+            moved_count = sum(qty for _, _, qty in taken)
 
             print_notify(f"Moved {moved_count} cards in bulk from {user_id} to {request.to_username}.")
 
             return {"status": "success", "message": f"Moved {moved_count} cards."}
-        
+
         except Exception as e:
 
             db.rollback()
@@ -1209,7 +1202,7 @@ def move_bulk(request: MoveBulkCardRequest, user_id: int = Depends(JWT_get_user)
             print(f"Failed bulk move: {e}")
 
             raise HTTPException(status_code=500, detail="Database update failed.")
-        
+
         finally:
             db.close()
 
@@ -1324,6 +1317,7 @@ class CardSearchRequest(BaseModel):
     toughness: Optional[str] = None
     toughness_operator: Optional[str] = None
     rarity: Optional[str] = None
+    set_code: Optional[str] = None  # Cards with any printing in this set, e.g. "c21"
     owned: Optional[bool] = False
     quantity: Optional[int] = None
     quantity_operator: Optional[str] = None
@@ -1343,7 +1337,12 @@ def search_cards(request: CardSearchRequest, user_id: int = Depends(JWT_get_user
                     r.w, r.u, r.b, r.r, r.g, 
                     COALESCE(i.quantity, 0) as quantity 
                 FROM ref_cards r
-                LEFT JOIN inventory i ON r.oracle_id = i.oracle_id AND i.user_id = %s
+                LEFT JOIN (
+                    SELECT oracle_id, CAST(SUM(quantity) AS SIGNED) AS quantity
+                    FROM inventory
+                    WHERE user_id = %s
+                    GROUP BY oracle_id
+                ) i ON r.oracle_id = i.oracle_id
                 WHERE 1=1
                 """
             
@@ -1402,6 +1401,10 @@ def search_cards(request: CardSearchRequest, user_id: int = Depends(JWT_get_user
             if request.rarity:
                 query += " AND r.rarity = %s"
                 params.append(request.rarity)
+
+            if request.set_code:
+                query += " AND EXISTS (SELECT 1 FROM ref_printings p WHERE p.oracle_id = r.oracle_id AND p.set_code = %s)"
+                params.append(request.set_code.strip().lower())
             
             # Color identity
 
@@ -1444,6 +1447,54 @@ def search_cards(request: CardSearchRequest, user_id: int = Depends(JWT_get_user
 
             raise HTTPException(status_code=500, detail=f"Database query failed.")
         
+        finally:
+            db.close()
+
+# Lists every printing of a card with how many of each the user owns
+@api_router.get("/get_printings")
+def get_printings(oracle_id: str, user_id: int = Depends(JWT_get_user)):
+
+    db = get_db()
+    with db.cursor(dictionary=True) as cursor:
+        try:
+
+            cursor.execute(
+                """
+                SELECT
+                    p.scryfall_id, p.set_code, p.set_name, p.collector_number, p.rarity,
+                    p.released_at, p.lang, p.image_uri, p.scryfall_uri,
+                    COALESCE(i.quantity, 0) AS quantity
+                FROM ref_printings p
+                LEFT JOIN inventory i ON i.scryfall_id = p.scryfall_id AND i.user_id = %s
+                WHERE p.oracle_id = %s
+                ORDER BY p.released_at DESC, p.set_code, CAST(p.collector_number AS UNSIGNED), p.collector_number
+                """,
+                (user_id, oracle_id)
+            )
+            printings = cursor.fetchall()
+
+            cursor.execute(
+                """
+                SELECT quantity
+                FROM inventory
+                WHERE user_id = %s AND oracle_id = %s AND scryfall_id IS NULL
+                """,
+                (user_id, oracle_id)
+            )
+            unspecified = cursor.fetchone()
+
+            return {
+                "status": "success",
+                "printings": printings,
+                "unspecified_quantity": unspecified['quantity'] if unspecified else 0
+            }
+
+        except Exception as e:
+
+            print(f"Printings fetch failed: {e}")
+
+            raise HTTPException(status_code=500, detail="Database query failed.")
+
         finally:
             db.close()
 
@@ -1514,8 +1565,11 @@ def compare_ranked_cards(request: RankingChoiceRequest, user_id: int = Depends(J
                     cr.wins,
                     cr.losses
                 FROM card_rankings cr
-                JOIN inventory i ON i.user_id = cr.user_id AND i.oracle_id = cr.oracle_id
-                WHERE cr.user_id = %s AND cr.oracle_id IN (%s, %s) AND i.quantity > 0
+                WHERE cr.user_id = %s AND cr.oracle_id IN (%s, %s)
+                  AND EXISTS (
+                      SELECT 1 FROM inventory i
+                      WHERE i.user_id = cr.user_id AND i.oracle_id = cr.oracle_id AND i.quantity > 0
+                  )
                 FOR UPDATE
                 """,
                 (

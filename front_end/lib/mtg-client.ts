@@ -3,11 +3,38 @@ import Cookies from 'js-cookie';
 const API_BASE_URL = 'https://vm.deklenn.dev';
 const API_KEY = process.env.NEXT_PUBLIC_API_KEY || '';
 
+export interface OwnedPrinting {
+  scryfall_id: string | null;
+  set_code: string | null;
+  set_name: string | null;
+  collector_number: string | null;
+  quantity: number;
+}
+
 export interface Card {
   card_name: string;
   type_line: string;
   quantity: number;
+  printings?: OwnedPrinting[];
   [key: string]: any;
+}
+
+export interface Printing {
+  scryfall_id: string;
+  set_code: string;
+  set_name: string;
+  collector_number: string;
+  rarity: string;
+  released_at: string | null;
+  lang: string;
+  image_uri: string | null;
+  scryfall_uri: string | null;
+  quantity: number;
+}
+
+export interface PrintingsResponse {
+  printings: Printing[];
+  unspecified_quantity: number;
 }
 
 export async function registerUser(username: string, password: string, discord: string): Promise<any> {
@@ -95,6 +122,17 @@ export async function fetchInventory(): Promise<Card[]> {
   }));
 }
 
+export async function fetchPrintings(oracleId: string): Promise<PrintingsResponse> {
+  const data = await fetchWithAuth(`/get_printings?oracle_id=${encodeURIComponent(oracleId)}`, {
+    method: 'GET',
+  });
+
+  return {
+    printings: data.printings || [],
+    unspecified_quantity: data.unspecified_quantity || 0,
+  };
+}
+
 export async function fetchCards(filters: Record<string, any>): Promise<Card[]> {
   const data = await fetchWithAuth('/search_cards', {
     method: 'POST',
@@ -148,6 +186,8 @@ export async function fetchPreferences(): Promise<any[]> {
 export interface CardInput {
   name: string;
   quantity: number;
+  set_code?: string;
+  collector_number?: string;
 }
 
 export interface CardResponse {
@@ -174,6 +214,8 @@ export async function removeCard(card: CardInput): Promise<CardResponse> {
 export interface BulkCardInput {
   name: string;
   quantity: number;
+  set_code?: string;
+  collector_number?: string;
 }
 
 export interface BulkResponse {

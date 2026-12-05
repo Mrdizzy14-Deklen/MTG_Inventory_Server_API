@@ -9,7 +9,7 @@ import { Label } from '@/components/ui/label';
 import { X } from 'lucide-react';
 import { blake2s } from '@noble/hashes/blake2.js';
 
-import { addCard, removeCard } from '@/lib/mtg-client';
+import { addCard, removeCard, fetchPrintings, Printing } from '@/lib/mtg-client';
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'https://vm.deklenn.dev';
 
@@ -64,7 +64,7 @@ export function CardDetailModal({
   onUpdatePreference,
   currentPreference,
   onQuantityChange,
-  pileNum = 8, // Set a default number of piles if not provided
+  pileNum = 32,
 }: CardDetailModalProps) {
   const [selectedPreference, setSelectedPreference] = useState<PreferenceType>(null);
   const [title, setTitle] = useState('');
@@ -73,7 +73,39 @@ export function CardDetailModal({
   
   const [localQuantity, setLocalQuantity] = useState(card.quantity || 0);
   const [isUpdatingQuantity, setIsUpdatingQuantity] = useState(false);
-  
+
+  const [printings, setPrintings] = useState<Printing[]>([]);
+  const [unspecifiedQuantity, setUnspecifiedQuantity] = useState(0);
+  const [printingsLoaded, setPrintingsLoaded] = useState(false);
+  const [selectedPrintingId, setSelectedPrintingId] = useState('');
+
+  useEffect(() => {
+    if (!isOpen || !card.oracle_id) return;
+
+    let cancelled = false;
+    setPrintingsLoaded(false);
+    setPrintings([]);
+    setUnspecifiedQuantity(0);
+    setSelectedPrintingId('');
+
+    fetchPrintings(card.oracle_id)
+      .then(({ printings, unspecified_quantity }) => {
+        if (cancelled) return;
+
+        setPrintings(printings);
+        setUnspecifiedQuantity(unspecified_quantity);
+
+        const firstOwned = printings.find((p) => p.quantity > 0);
+        setSelectedPrintingId(unspecified_quantity > 0 || !firstOwned ? '' : firstOwned.scryfall_id);
+        setPrintingsLoaded(true);
+      })
+      .catch((error) => console.error('Failed to load printings:', error));
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, card.oracle_id]);
+
   useEffect(() => {
     if (!isOpen) return;
 
@@ -123,38 +155,55 @@ export function CardDetailModal({
   const isOwned = (card.quantity || 0) > 0;
   const isPreferenceSelected = selectedPreference !== null;
 
-  const handleIncrement = async () => {
-    const newQuantity = localQuantity + 1;
-    setLocalQuantity(newQuantity);
+  const selectedPrinting = printings.find((p) => p.scryfall_id === selectedPrintingId);
+
+  const selectedQuantity = printingsLoaded
+    ? (selectedPrinting?.quantity ?? unspecifiedQuantity)
+    : localQuantity;
+
+  const ownedSummary = [
+    ...(unspecifiedQuantity > 0 ? [`${unspecifiedQuantity} unspecified`] : []),
+    ...printings
+      .filter((p) => p.quantity > 0)
+      .map((p) => `${p.quantity} ${p.set_code.toUpperCase()} #${p.collector_number}`),
+  ];
+
+  const imageSrc = selectedPrinting?.image_uri || `${API_BASE_URL}/images/${card.oracle_id}.jpg`;
+
+  const adjustQuantity = async (delta: 1 | -1) => {
+    if (delta < 0 && selectedQuantity <= 0) return;
+
+    const input = {
+      name: displayName,
+      quantity: 1,
+      ...(selectedPrinting && {
+        set_code: selectedPrinting.set_code,
+        collector_number: selectedPrinting.collector_number,
+      }),
+    };
+
     setIsUpdatingQuantity(true);
     try {
-      await addCard({ name: displayName, quantity: 1 });
+      await (delta > 0 ? addCard(input) : removeCard(input));
+
+      if (selectedPrinting) {
+        setPrintings((prev) =>
+          prev.map((p) =>
+            p.scryfall_id === selectedPrinting.scryfall_id ? { ...p, quantity: p.quantity + delta } : p
+          )
+        );
+      } else {
+        setUnspecifiedQuantity((q) => q + delta);
+      }
+
+      const newTotal = localQuantity + delta;
+      setLocalQuantity(newTotal);
 
       if (card.oracle_id) {
-        onQuantityChange?.(card.oracle_id, newQuantity);
+        onQuantityChange?.(card.oracle_id, newTotal);
       }
     } catch (error) {
-      console.error('Failed to add card:', error);
-      setLocalQuantity(localQuantity); // Revert on failure
-    } finally {
-      setIsUpdatingQuantity(false);
-    }
-  };
-
-  const handleDecrement = async () => {
-    if (localQuantity <= 0) return;
-    const newQuantity = localQuantity - 1;
-    setLocalQuantity(newQuantity);
-    setIsUpdatingQuantity(true);
-    try {
-      await removeCard({ name: displayName, quantity: 1 });
-      
-      if (card.oracle_id) {
-        onQuantityChange?.(card.oracle_id, newQuantity);
-      }
-    } catch (error) {
-      console.error('Failed to remove card:', error);
-      setLocalQuantity(localQuantity);
+      console.error(`Failed to ${delta > 0 ? 'add' : 'remove'} card:`, error);
     } finally {
       setIsUpdatingQuantity(false);
     }
@@ -167,7 +216,7 @@ export function CardDetailModal({
       <div className="bg-card rounded-lg border border-border w-full max-w-4xl max-h-[90vh] overflow-y-auto">
         <div className="flex justify-between items-start p-6 border-b border-border">
           <h2 className="text-2xl font-bold text-foreground">
-            {displayName} {pile !== '' && `(${pile})`}
+            {displayName} {pile !== '' && `(pile: ${pile})`}
           </h2>
           <button
             onClick={onClose}
@@ -183,7 +232,8 @@ export function CardDetailModal({
             <div className="relative w-64 h-89 rounded-lg bg-muted overflow-hidden border border-border flex items-center justify-center shadow-lg">
               {card.oracle_id ? (
                 <img
-                  src={`${API_BASE_URL}/images/${card.oracle_id}.jpg`}
+                  key={imageSrc}
+                  src={imageSrc}
                   alt={displayName}
                   className="w-full h-full object-contain"
                   onError={(e) => {
@@ -197,7 +247,7 @@ export function CardDetailModal({
             
             {/* Scryfall Link */}
             <a
-              href={card.scryfall_uri || `https://scryfall.com/search?q=!"${encodeURIComponent(displayName)}"`}
+              href={selectedPrinting?.scryfall_uri || card.scryfall_uri || `https://scryfall.com/search?q=!"${encodeURIComponent(displayName)}"`}
               target="_blank"
               rel="noopener noreferrer"
               className="mt-4 text-sm font-medium text-primary hover:underline hover:text-primary/80 transition-colors"
@@ -205,13 +255,35 @@ export function CardDetailModal({
               Scryfall Page
             </a>
 
+            {/* Printing Selector */}
+            <select
+              value={selectedPrintingId}
+              onChange={(e) => setSelectedPrintingId(e.target.value)}
+              disabled={!printingsLoaded || isUpdatingQuantity}
+              className="mt-6 w-full h-10 rounded-md border border-border bg-background px-3 text-sm text-foreground disabled:opacity-50"
+              aria-label="Printing"
+            >
+              <option value="">
+                {`${printingsLoaded ? 'Unspecified printing' : 'Loading printings...'}${
+                  unspecifiedQuantity > 0 ? ` (${unspecifiedQuantity} owned)` : ''
+                }`}
+              </option>
+              {printings.map((p) => (
+                <option key={p.scryfall_id} value={p.scryfall_id}>
+                  {`${p.set_name} (${p.set_code.toUpperCase()}) #${p.collector_number}${
+                    p.quantity > 0 ? ` (${p.quantity} owned)` : ''
+                  }`}
+                </option>
+              ))}
+            </select>
+
             {/* Contiguous Quantity Adjuster */}
-            <div className="mt-6 flex items-center h-10 w-full rounded-md border border-border overflow-hidden">
+            <div className="mt-3 flex items-center h-10 w-full rounded-md border border-border overflow-hidden">
               <button
-                onClick={handleDecrement}
-                disabled={localQuantity === 0 || isUpdatingQuantity}
+                onClick={() => adjustQuantity(-1)}
+                disabled={selectedQuantity === 0 || isUpdatingQuantity}
                 className={`flex-1 h-full flex items-center justify-center font-bold text-xl transition-colors disabled:opacity-50 ${
-                  localQuantity > 0
+                  selectedQuantity > 0
                     ? 'bg-red-500 hover:bg-red-600 text-white cursor-pointer'
                     : 'bg-muted text-muted-foreground cursor-not-allowed'
                 }`}
@@ -221,11 +293,11 @@ export function CardDetailModal({
               </button>
               
               <div className="flex-[1.5] h-full flex items-center justify-center font-semibold bg-background text-foreground border-x border-border">
-                {localQuantity}
+                {selectedQuantity}
               </div>
-              
+
               <button
-                onClick={handleIncrement}
+                onClick={() => adjustQuantity(1)}
                 disabled={isUpdatingQuantity}
                 className="flex-1 h-full flex items-center justify-center font-bold text-xl bg-green-500 hover:bg-green-600 text-white transition-colors disabled:opacity-50 cursor-pointer"
                 aria-label="Increase quantity"
@@ -233,6 +305,13 @@ export function CardDetailModal({
                 +
               </button>
             </div>
+
+            {/* Owned copies across all printings */}
+            {ownedSummary.length > 0 && (
+              <p className="mt-2 w-full text-xs text-muted-foreground text-center">
+                {localQuantity} owned: {ownedSummary.join(', ')}
+              </p>
+            )}
             
           </div>
 
